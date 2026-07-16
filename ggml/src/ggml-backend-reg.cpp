@@ -58,6 +58,10 @@
 #include "ggml-opencl.h"
 #endif
 
+#ifdef GGML_USE_VC4
+#include "ggml-vc4/ggml-vc4.h"
+#endif
+
 #ifdef GGML_USE_HEXAGON
 #include "ggml-hexagon.h"
 #endif
@@ -163,6 +167,10 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_CPU
         register_backend(ggml_backend_cpu_reg());
+#endif
+
+#ifdef GGML_USE_VC4
+    register_backend(ggml_backend_vc4_reg_init());
 #endif
     }
 
