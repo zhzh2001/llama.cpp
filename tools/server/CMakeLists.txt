@@ -60,4 +60,8 @@ add_executable(${TARGET} main.cpp)
 install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
+
+if(NOT LLAMA_BUILD_SERVER)
+    set_target_properties(${TARGET} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -169,7 +169,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             unsigned * arm_unif = (unsigned *)((uint8_t *)ctx->b_scratch.arm_addr + offset);
             offset = (offset + 12 * 5 * 4 + 3) & ~3;
             
-            GGML_ASSERT(offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow");
+            GGML_ASSERT(offset <= 12 * 1024 * 1024 && "VC4 scratch buffer overflow");
             
             int rows_per_qpu = 16;
             int qpus = 12;
@@ -339,7 +339,7 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         return NULL;
     }
 
-    ctx->b_scratch = qpu_mem_alloc(ctx->mb, 4 * 1024 * 1024); // 4MB streaming buffer
+    ctx->b_scratch = qpu_mem_alloc(ctx->mb, 12 * 1024 * 1024); // 12MB streaming buffer
     if (!ctx->b_scratch.arm_addr) {
         fprintf(stderr, "VC4: Failed to allocate scratch buffer!\n");
         qpu_mem_free(ctx->mb, &ctx->b_code);
