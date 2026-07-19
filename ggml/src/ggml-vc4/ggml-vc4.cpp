@@ -24,7 +24,8 @@ struct vc4_weight_cache {
 struct ggml_backend_vc4_context {
     int mb;
     struct qpu_execution_context exec_ctx;
-    struct qpu_buffer b_code;
+    struct qpu_buffer b_code_q4_0;
+    struct qpu_buffer b_code_q8_0;
     struct qpu_buffer b_scratch;
 };
 
@@ -79,7 +80,8 @@ static bool ggml_backend_vc4_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
     if (op->op == GGML_OP_MUL_MAT) {
-        if (op->src[0]->type == GGML_TYPE_Q4_0) {
+        printf("VC4 supports_op: name=%s, type=%s (%d)\n", op->name, ggml_type_name(op->src[0]->type), op->src[0]->type);
+        if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q8_0) {
             return true;
         }
     }
@@ -108,7 +110,8 @@ static void ggml_backend_vc4_free(ggml_backend_t backend) {
     if (backend->context) {
         ggml_backend_vc4_context * ctx = (ggml_backend_vc4_context *)backend->context;
         if (ctx->b_scratch.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_scratch);
-        if (ctx->b_code.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code);
+        if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
+        if (ctx->b_code_q8_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q8_0);
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
         mbox_close(ctx->mb);
@@ -128,7 +131,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
     for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         
-        if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q4_0) {
+        if (node->op == GGML_OP_MUL_MAT && (node->src[0]->type == GGML_TYPE_Q4_0 || node->src[0]->type == GGML_TYPE_Q8_0)) {
             struct ggml_tensor * weight = node->src[0];
             struct ggml_tensor * act = node->src[1];
             struct ggml_tensor * out = node;
@@ -138,6 +141,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                 return GGML_STATUS_FAILED;
             }
             
+            bool is_q8 = weight->type == GGML_TYPE_Q8_0;
             int M = weight->ne[1];
             int K = weight->ne[0];
             int num_blocks = K / 32;
@@ -150,7 +154,8 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             
             int M_padded = (M + 15) & ~15;
             
-            uint32_t quants_size = M_padded * num_blocks * 16;
+            uint32_t quants_per_block = is_q8 ? 32 : 16;
+            uint32_t quants_size = M_padded * num_blocks * quants_per_block;
             uint32_t scales_size = M_padded * num_blocks * 2;
             uint32_t act_size = K * sizeof(float);
             uint32_t out_size = M_padded * sizeof(float);
@@ -176,7 +181,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             unsigned * arm_unif = (unsigned *)((uint8_t *)ctx->b_scratch.arm_addr + offset);
             offset = (offset + 12 * 5 * 4 + 3) & ~3;
             
-            GGML_ASSERT(offset <= 12 * 1024 * 1024 && "VC4 scratch buffer overflow");
+            GGML_ASSERT(offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow");
             
             int rows_per_qpu = 16;
             int qpus = 12;
@@ -239,10 +244,17 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                                         cached_scales[dst_idx] = *(const uint16_t *)block_ptr;
                                         
                                         const uint8_t * qs = block_ptr + 2;
-                                        uint8_t * dst_qs = &cached_quants[dst_idx * 16];
-                                        for (int i = 0; i < 8; i++) {
-                                            dst_qs[i] = (qs[i*2] & 0xF) | ((qs[i*2+1] & 0xF) << 4);
-                                            dst_qs[i+8] = ((qs[i*2] >> 4) & 0xF) | (qs[i*2+1] & 0xF0);
+                                        if (is_q8) {
+                                            uint8_t * dst_qs = &cached_quants[dst_idx * 32];
+                                            for (int i = 0; i < 32; i++) {
+                                                dst_qs[i] = (uint8_t)((int8_t)qs[i] + 128);
+                                            }
+                                        } else {
+                                            uint8_t * dst_qs = &cached_quants[dst_idx * 16];
+                                            for (int i = 0; i < 8; i++) {
+                                                dst_qs[i] = (qs[i*2] & 0xF) | ((qs[i*2+1] & 0xF) << 4);
+                                                dst_qs[i+8] = ((qs[i*2] >> 4) & 0xF) | (qs[i*2+1] & 0xF0);
+                                            }
                                         }
                                     }
                                 }
@@ -290,14 +302,16 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                             
                             for (int q = 0; q < active_qpus; q++) {
                                 int row = r_base + q * rows_per_qpu;
-                                arm_unif[q*5 + 0] = cur_bus_quants + row * num_blocks * 16;
+                                arm_unif[q*5 + 0] = cur_bus_quants + row * num_blocks * quants_per_block;
                                 arm_unif[q*5 + 1] = cur_bus_scales + row * num_blocks * 2;
                                 arm_unif[q*5 + 2] = bus_act;
                                 arm_unif[q*5 + 3] = bus_out + row * 4;
                                 arm_unif[q*5 + 4] = num_blocks;
                             }
                             
-                            int ret = qpu_execute(&ctx->exec_ctx, ctx->b_code.bus_addr, bus_unif, active_qpus, 5 * sizeof(unsigned));                            dispatch_count++;
+                            struct qpu_buffer b_code = is_q8 ? ctx->b_code_q8_0 : ctx->b_code_q4_0;
+                            int ret = qpu_execute(&ctx->exec_ctx, b_code.bus_addr, bus_unif, active_qpus, 5 * sizeof(unsigned));
+                            dispatch_count++;
                             if (ret < 0) {
                                 fprintf(stderr, "VC4: QPU execute failed (ret=%d) at node %d, M=%d K=%d, r_base=%d\n",
                                         ret, i, M, K, r_base);
@@ -364,11 +378,11 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         fseek(f, 0, SEEK_END);
         unsigned code_size = ftell(f);
         fseek(f, 0, SEEK_SET);
-        ctx->b_code = qpu_mem_alloc(ctx->mb, code_size + 1024);
-        fread(ctx->b_code.arm_addr, 1, code_size, f);
+        ctx->b_code_q4_0 = qpu_mem_alloc(ctx->mb, code_size + 1024);
+        fread(ctx->b_code_q4_0.arm_addr, 1, code_size, f);
         fclose(f);
     } else {
-        printf("VC4: Failed to load QPU kernel binary!\n");
+        printf("VC4: Failed to load Q4_0 kernel binary!\n");
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
         mbox_close(ctx->mb);
@@ -376,10 +390,29 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         return NULL;
     }
 
-    ctx->b_scratch = qpu_mem_alloc(ctx->mb, 12 * 1024 * 1024); // 12MB streaming buffer
+    FILE *f8 = fopen("/home/paleshell/libqpu_compute/qpu_asm/matvec_q8_0.bin", "rb");
+    if (f8) {
+        fseek(f8, 0, SEEK_END);
+        unsigned code_size = ftell(f8);
+        fseek(f8, 0, SEEK_SET);
+        ctx->b_code_q8_0 = qpu_mem_alloc(ctx->mb, code_size + 1024);
+        fread(ctx->b_code_q8_0.arm_addr, 1, code_size, f8);
+        fclose(f8);
+    } else {
+        printf("VC4: Failed to load Q8_0 kernel binary!\n");
+        if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
+        qpu_exec_cleanup(&ctx->exec_ctx);
+        qpu_enable(ctx->mb, 0);
+        mbox_close(ctx->mb);
+        delete ctx;
+        return NULL;
+    }
+
+    ctx->b_scratch = qpu_mem_alloc(ctx->mb, 4 * 1024 * 1024); // 4MB streaming buffer
     if (!ctx->b_scratch.arm_addr) {
         fprintf(stderr, "VC4: Failed to allocate scratch buffer!\n");
-        qpu_mem_free(ctx->mb, &ctx->b_code);
+        if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
+        if (ctx->b_code_q8_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q8_0);
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
         mbox_close(ctx->mb);
