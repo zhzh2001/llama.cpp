@@ -13,6 +13,13 @@ extern "C" {
 #include "qpu_mailbox.h"
 }
 
+// VC4 Weight Cache for Zero-Copy / Streaming Hybrid
+struct vc4_weight_cache {
+    bool is_gpu;
+    struct qpu_buffer gpu_buf;
+    void * cpu_ptr;
+};
+
 // VC4 Context
 struct ggml_backend_vc4_context {
     int mb;
@@ -177,6 +184,9 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             
             int last_i02 = -1;
             int last_i03 = -1;
+            
+            unsigned cur_bus_quants = 0;
+            unsigned cur_bus_scales = 0;
 
             mulmat_count++;
             qpu_exec_reset_stats();
@@ -188,14 +198,32 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                     int i03 = i3 / r3;
                     
                     if (i02 != last_i02 || i03 != last_i03) {
-                    if (weight->extra == NULL) {
+                    vc4_weight_cache * cache = (vc4_weight_cache *)weight->extra;
+                    if (cache == NULL) {
                         uint32_t layer_cache_size = quants_size + scales_size;
                         uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
-                        uint8_t * cached_data = (uint8_t *)malloc(total_cache_size);
-                        if (!cached_data) {
-                            fprintf(stderr, "VC4: malloc failed for weight cache (%u bytes)\n", total_cache_size);
-                            return GGML_STATUS_FAILED;
+                        
+                        cache = new vc4_weight_cache;
+                        cache->is_gpu = false;
+                        cache->cpu_ptr = NULL;
+                        
+                        // Try allocating in GPU memory first (Strategy B)
+                        struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
+                        if (gpu_buf.arm_addr != NULL) {
+                            cache->is_gpu = true;
+                            cache->gpu_buf = gpu_buf;
+                        } else {
+                            // Fallback to CPU memory (Strategy A)
+                            cache->is_gpu = false;
+                            cache->cpu_ptr = malloc(total_cache_size);
+                            if (!cache->cpu_ptr) {
+                                fprintf(stderr, "VC4: malloc failed for weight cache (%u bytes)\n", total_cache_size);
+                                delete cache;
+                                return GGML_STATUS_FAILED;
+                            }
                         }
+                        
+                        uint8_t * cached_data = cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr;
                         
                         for (int w3 = 0; w3 < weight->ne[3]; w3++) {
                             for (int w2 = 0; w2 < weight->ne[2]; w2++) {
@@ -220,21 +248,30 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                                 }
                             }
                         }
-                        weight->extra = cached_data;
+                        weight->extra = cache;
                     }
                     
                     uint32_t layer_cache_size = quants_size + scales_size;
-                    uint8_t * current_cache = (uint8_t *)weight->extra + (i03 * weight->ne[2] + i02) * layer_cache_size;
-                    uint64_t mc_start = get_time_us();
-                    memcpy(arm_quants, current_cache, quants_size);
-                    memcpy(arm_scales, current_cache + quants_size, scales_size);
-                    memcpy_us += get_time_us() - mc_start;
+                    
+                    if (cache->is_gpu) {
+                        uint32_t offset_in_cache = (i03 * weight->ne[2] + i02) * layer_cache_size;
+                        cur_bus_quants = cache->gpu_buf.bus_addr + offset_in_cache;
+                        cur_bus_scales = cache->gpu_buf.bus_addr + offset_in_cache + quants_size;
+                    } else {
+                        // Strategy A: copy to scratch buffer
+                        uint8_t * current_cache = (uint8_t *)cache->cpu_ptr + (i03 * weight->ne[2] + i02) * layer_cache_size;
+                        uint64_t mc_start = get_time_us();
+                        memcpy(arm_quants, current_cache, quants_size);
+                        memcpy(arm_scales, current_cache + quants_size, scales_size);
                         memcpy_us += get_time_us() - mc_start;
-                        
-                        last_i02 = i02;
-                        last_i03 = i03;
+                        cur_bus_quants = bus_quants;
+                        cur_bus_scales = bus_scales;
                     }
-
+                    
+                    last_i02 = i02;
+                    last_i03 = i03;
+                    }
+ 
                     for (int i1 = 0; i1 < N; i1++) {
                         // Copy activation for this batch
                         const char * src_act_base = (const char *)act->data + i1 * act->nb[1] + i2 * act->nb[2] + i3 * act->nb[3];
@@ -253,8 +290,8 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                             
                             for (int q = 0; q < active_qpus; q++) {
                                 int row = r_base + q * rows_per_qpu;
-                                arm_unif[q*5 + 0] = bus_quants + row * num_blocks * 16;
-                                arm_unif[q*5 + 1] = bus_scales + row * num_blocks * 2;
+                                arm_unif[q*5 + 0] = cur_bus_quants + row * num_blocks * 16;
+                                arm_unif[q*5 + 1] = cur_bus_scales + row * num_blocks * 2;
                                 arm_unif[q*5 + 2] = bus_act;
                                 arm_unif[q*5 + 3] = bus_out + row * 4;
                                 arm_unif[q*5 + 4] = num_blocks;
