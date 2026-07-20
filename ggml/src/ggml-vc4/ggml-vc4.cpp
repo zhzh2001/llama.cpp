@@ -194,13 +194,6 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             uint32_t out_size = M_padded * sizeof(float);
             
             uint32_t offset = 0;
-            unsigned bus_quants = ctx->b_scratch.bus_addr + offset;
-            uint8_t * arm_quants = (uint8_t *)ctx->b_scratch.arm_addr + offset;
-            offset = (offset + quants_size + 3) & ~3;
-            
-            unsigned bus_scales = ctx->b_scratch.bus_addr + offset;
-            uint16_t * arm_scales = (uint16_t *)((uint8_t *)ctx->b_scratch.arm_addr + offset);
-            offset = (offset + scales_size + 3) & ~3;
             
             unsigned bus_act = ctx->b_scratch.bus_addr + offset;
             float * arm_act = (float *)((uint8_t *)ctx->b_scratch.arm_addr + offset);
@@ -215,6 +208,9 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             offset = (offset + 12 * 5 * 4 + 3) & ~3;
             
             GGML_ASSERT(offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow");
+            
+            uint32_t base_scratch_offset = offset;
+
             
             int rows_per_qpu = 16;
             int qpus = 12;
@@ -336,6 +332,18 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                         cur_bus_scales = cache->gpu_buf.bus_addr + offset_in_cache + quants_size;
                     } else {
                         // Strategy A: copy to scratch buffer
+                        unsigned fallback_offset = base_scratch_offset;
+                        
+                        unsigned bus_quants = ctx->b_scratch.bus_addr + fallback_offset;
+                        uint8_t * arm_quants = (uint8_t *)ctx->b_scratch.arm_addr + fallback_offset;
+                        fallback_offset = (fallback_offset + quants_size + 3) & ~3;
+                        
+                        unsigned bus_scales = ctx->b_scratch.bus_addr + fallback_offset;
+                        uint16_t * arm_scales = (uint16_t *)((uint8_t *)ctx->b_scratch.arm_addr + fallback_offset);
+                        fallback_offset = (fallback_offset + scales_size + 3) & ~3;
+                        
+                        GGML_ASSERT(fallback_offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow in Strategy A");
+                        
                         uint8_t * current_cache = (uint8_t *)cache->cpu_ptr + (i03 * weight->ne[2] + i02) * layer_cache_size;
                         uint64_t mc_start = get_time_us();
                         memcpy(arm_quants, current_cache, quants_size);
