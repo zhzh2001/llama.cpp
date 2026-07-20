@@ -227,14 +227,16 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
 
             // Loop over batch
             for (int i3 = 0; i3 < ne3; i3++) {
+                vc4_weight_cache * cache = (vc4_weight_cache *)weight->extra;
+                uint32_t layer_cache_size = quants_size + scales_size;
+                
                 for (int i2 = 0; i2 < ne2; i2++) {
                     int i02 = i2 / r2;
                     int i03 = i3 / r3;
                     
                     if (i02 != last_i02 || i03 != last_i03) {
-                    vc4_weight_cache * cache = (vc4_weight_cache *)weight->extra;
+                    cache = (vc4_weight_cache *)weight->extra;
                     if (cache == NULL) {
-                        uint32_t layer_cache_size = quants_size + scales_size;
                         uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
                         
                         cache = new vc4_weight_cache;
@@ -331,26 +333,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                         cur_bus_quants = cache->gpu_buf.bus_addr + offset_in_cache;
                         cur_bus_scales = cache->gpu_buf.bus_addr + offset_in_cache + quants_size;
                     } else {
-                        // Strategy A: copy to scratch buffer
-                        unsigned fallback_offset = base_scratch_offset;
-                        
-                        unsigned bus_quants = ctx->b_scratch.bus_addr + fallback_offset;
-                        uint8_t * arm_quants = (uint8_t *)ctx->b_scratch.arm_addr + fallback_offset;
-                        fallback_offset = (fallback_offset + quants_size + 3) & ~3;
-                        
-                        unsigned bus_scales = ctx->b_scratch.bus_addr + fallback_offset;
-                        uint16_t * arm_scales = (uint16_t *)((uint8_t *)ctx->b_scratch.arm_addr + fallback_offset);
-                        fallback_offset = (fallback_offset + scales_size + 3) & ~3;
-                        
-                        GGML_ASSERT(fallback_offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow in Strategy A");
-                        
-                        uint8_t * current_cache = (uint8_t *)cache->cpu_ptr + (i03 * weight->ne[2] + i02) * layer_cache_size;
-                        uint64_t mc_start = get_time_us();
-                        memcpy(arm_quants, current_cache, quants_size);
-                        memcpy(arm_scales, current_cache + quants_size, scales_size);
-                        memcpy_us += get_time_us() - mc_start;
-                        cur_bus_quants = bus_quants;
-                        cur_bus_scales = bus_scales;
+                        // Strategy A: weights are streamed per dispatch chunk below
                     }
                     
                     last_i02 = i02;
@@ -373,11 +356,43 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                             int rows_left = M_padded - r_base;
                             int active_qpus = (rows_left + rows_per_qpu - 1) / rows_per_qpu;
                             if (active_qpus > qpus) active_qpus = qpus;
+                            int dispatch_rows = active_qpus * rows_per_qpu;
+                            
+                            unsigned this_bus_quants = cur_bus_quants;
+                            unsigned this_bus_scales = cur_bus_scales;
+                            
+                            if (!cache->is_cma && !cache->is_gpu) {
+                                unsigned fallback_offset = base_scratch_offset;
+                                
+                                unsigned bus_quants = ctx->b_scratch.bus_addr + fallback_offset;
+                                uint8_t * arm_quants = (uint8_t *)ctx->b_scratch.arm_addr + fallback_offset;
+                                uint32_t chunk_quants_size = dispatch_rows * num_blocks * quants_per_block;
+                                fallback_offset = (fallback_offset + chunk_quants_size + 3) & ~3;
+                                
+                                unsigned bus_scales = ctx->b_scratch.bus_addr + fallback_offset;
+                                uint16_t * arm_scales = (uint16_t *)((uint8_t *)ctx->b_scratch.arm_addr + fallback_offset);
+                                uint32_t chunk_scales_size = dispatch_rows * num_blocks * 2;
+                                fallback_offset = (fallback_offset + chunk_scales_size + 3) & ~3;
+                                
+                                GGML_ASSERT(fallback_offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow in Strategy A dispatch chunk");
+                                
+                                uint8_t * current_cache = (uint8_t *)cache->cpu_ptr + (i03 * weight->ne[2] + i02) * layer_cache_size;
+                                uint8_t * src_quants = current_cache + r_base * num_blocks * quants_per_block;
+                                uint8_t * src_scales = current_cache + quants_size + r_base * num_blocks * 2;
+                                
+                                uint64_t mc_start = get_time_us();
+                                memcpy(arm_quants, src_quants, chunk_quants_size);
+                                memcpy(arm_scales, src_scales, chunk_scales_size);
+                                memcpy_us += get_time_us() - mc_start;
+                                
+                                this_bus_quants = bus_quants - r_base * num_blocks * quants_per_block;
+                                this_bus_scales = bus_scales - r_base * num_blocks * 2;
+                            }
                             
                             for (int q = 0; q < active_qpus; q++) {
                                 int row = r_base + q * rows_per_qpu;
-                                arm_unif[q*5 + 0] = cur_bus_quants + row * num_blocks * quants_per_block;
-                                arm_unif[q*5 + 1] = cur_bus_scales + row * num_blocks * 2;
+                                arm_unif[q*5 + 0] = this_bus_quants + row * num_blocks * quants_per_block;
+                                arm_unif[q*5 + 1] = this_bus_scales + row * num_blocks * 2;
                                 arm_unif[q*5 + 2] = bus_act;
                                 arm_unif[q*5 + 3] = bus_out + row * 4;
                                 arm_unif[q*5 + 4] = num_blocks;
