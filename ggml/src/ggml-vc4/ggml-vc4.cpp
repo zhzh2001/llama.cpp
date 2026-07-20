@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <stdint.h>
+#include <vector>
+#include <interface/vcsm/user-vcsm.h>
 
 extern "C" {
 #include "qpu_mem.h"
@@ -15,10 +17,36 @@ extern "C" {
 
 // VC4 Weight Cache for Zero-Copy / Streaming Hybrid
 struct vc4_weight_cache {
+    bool is_cma;
+    unsigned int cma_handle;
+    unsigned int cma_vc_handle;
+    unsigned int cma_bus_addr;
+    void * cma_cpu_ptr;
+
     bool is_gpu;
     struct qpu_buffer gpu_buf;
     void * cpu_ptr;
 };
+
+static void vc4_weight_cache_free(vc4_weight_cache * cache, int mb) {
+    if (cache->is_cma) {
+        if (cache->cma_cpu_ptr) {
+            vcsm_unlock_hdl(cache->cma_handle);
+        }
+        if (cache->cma_handle) {
+            vcsm_free(cache->cma_handle);
+        }
+    } else if (cache->is_gpu) {
+        if (cache->gpu_buf.arm_addr) {
+            qpu_mem_free(mb, &cache->gpu_buf);
+        }
+    } else {
+        if (cache->cpu_ptr) {
+            free(cache->cpu_ptr);
+        }
+    }
+    delete cache;
+}
 
 // VC4 Context
 struct ggml_backend_vc4_context {
@@ -27,7 +55,9 @@ struct ggml_backend_vc4_context {
     struct qpu_buffer b_code_q4_0;
     struct qpu_buffer b_code_q8_0;
     struct qpu_buffer b_scratch;
+    std::vector<vc4_weight_cache *> caches;
 };
+
 
 static uint64_t get_time_us() {
     struct timespec ts;
@@ -80,7 +110,6 @@ static bool ggml_backend_vc4_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
     if (op->op == GGML_OP_MUL_MAT) {
-        printf("VC4 supports_op: name=%s, type=%s (%d)\n", op->name, ggml_type_name(op->src[0]->type), op->src[0]->type);
         if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q8_0) {
             return true;
         }
@@ -109,12 +138,16 @@ static ggml_guid_t ggml_backend_vc4_guid() {
 static void ggml_backend_vc4_free(ggml_backend_t backend) {
     if (backend->context) {
         ggml_backend_vc4_context * ctx = (ggml_backend_vc4_context *)backend->context;
+        for (vc4_weight_cache * cache : ctx->caches) {
+            vc4_weight_cache_free(cache, ctx->mb);
+        }
         if (ctx->b_scratch.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_scratch);
         if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
         if (ctx->b_code_q8_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q8_0);
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
         mbox_close(ctx->mb);
+        vcsm_exit();
         delete ctx;
     }
     delete backend;
@@ -209,26 +242,46 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                         uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
                         
                         cache = new vc4_weight_cache;
-                        cache->is_gpu = false;
-                        cache->cpu_ptr = NULL;
+                        memset(cache, 0, sizeof(*cache));
                         
-                        // Try allocating in GPU memory first (Strategy B)
-                        struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
-                        if (gpu_buf.arm_addr != NULL) {
-                            cache->is_gpu = true;
-                            cache->gpu_buf = gpu_buf;
-                        } else {
-                            // Fallback to CPU memory (Strategy A)
-                            cache->is_gpu = false;
-                            cache->cpu_ptr = malloc(total_cache_size);
-                            if (!cache->cpu_ptr) {
-                                fprintf(stderr, "VC4: malloc failed for weight cache (%u bytes)\n", total_cache_size);
-                                delete cache;
-                                return GGML_STATUS_FAILED;
+                        // 1. Try allocating via VCSM-CMA first (true zero-copy)
+                        cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
+                        if (cache->cma_handle) {
+                            cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+                            if (cache->cma_cpu_ptr) {
+                                cache->is_cma = true;
+                                cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
+                                cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
+                                if (vc4_debug) {
+                                    fprintf(stderr, "VC4: CMA weight alloc success size=%u handle=%u bus_addr=0x%x\n",
+                                            total_cache_size, cache->cma_handle, cache->cma_bus_addr);
+                                }
+                            } else {
+                                vcsm_free(cache->cma_handle);
+                                cache->cma_handle = 0;
+                            }
+                        }
+
+                        // 2. Fallback to GPU memory (Strategy B)
+                        if (!cache->is_cma) {
+                            struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
+                            if (gpu_buf.arm_addr != NULL) {
+                                cache->is_gpu = true;
+                                cache->gpu_buf = gpu_buf;
+                            } else {
+                                // 3. Fallback to CPU memory (Strategy A)
+                                cache->is_gpu = false;
+                                cache->cpu_ptr = malloc(total_cache_size);
+                                if (!cache->cpu_ptr) {
+                                    fprintf(stderr, "VC4: malloc failed for weight cache (%u bytes)\n", total_cache_size);
+                                    delete cache;
+                                    return GGML_STATUS_FAILED;
+                                }
                             }
                         }
                         
-                        uint8_t * cached_data = cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr;
+                        uint8_t * cached_data = cache->is_cma ? (uint8_t *)cache->cma_cpu_ptr :
+                                                (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr);
                         
                         for (int w3 = 0; w3 < weight->ne[3]; w3++) {
                             for (int w2 = 0; w2 < weight->ne[2]; w2++) {
@@ -260,12 +313,24 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                                 }
                             }
                         }
+                        
+                        // Clean CPU cache if using CMA
+                        if (cache->is_cma) {
+                            vcsm_unlock_ptr(cache->cma_cpu_ptr);
+                            cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+                        }
+                        
                         weight->extra = cache;
+                        ctx->caches.push_back(cache);
                     }
                     
                     uint32_t layer_cache_size = quants_size + scales_size;
                     
-                    if (cache->is_gpu) {
+                    if (cache->is_cma) {
+                        uint32_t offset_in_cache = (i03 * weight->ne[2] + i02) * layer_cache_size;
+                        cur_bus_quants = cache->cma_bus_addr + offset_in_cache;
+                        cur_bus_scales = cache->cma_bus_addr + offset_in_cache + quants_size;
+                    } else if (cache->is_gpu) {
                         uint32_t offset_in_cache = (i03 * weight->ne[2] + i02) * layer_cache_size;
                         cur_bus_quants = cache->gpu_buf.bus_addr + offset_in_cache;
                         cur_bus_scales = cache->gpu_buf.bus_addr + offset_in_cache + quants_size;
@@ -283,6 +348,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                     last_i02 = i02;
                     last_i03 = i03;
                     }
+
  
                     for (int i1 = 0; i1 < N; i1++) {
                         // Copy activation for this batch
@@ -372,6 +438,15 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
     }
     qpu_enable(ctx->mb, 1);
     qpu_exec_init(&ctx->exec_ctx);
+
+    if (vcsm_init() != 0) {
+        fprintf(stderr, "VC4: Warning - Failed to initialize VCSM. Zero-copy will be disabled.\n");
+    } else {
+        if (vc4_debug) {
+            fprintf(stderr, "VC4: VCSM initialized successfully.\n");
+        }
+    }
+
 
     FILE *f = fopen("/home/paleshell/libqpu_compute/qpu_asm/matvec_q4_0.bin", "rb");
     if (f) {

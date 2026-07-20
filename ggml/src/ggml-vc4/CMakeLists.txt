@@ -13,4 +13,4 @@ target_include_directories(ggml-vc4 PUBLIC
     ${CMAKE_SOURCE_DIR}/../libqpu_compute
 )
 
-target_link_libraries(ggml-vc4 PRIVATE ggml-base)
+target_link_libraries(ggml-vc4 PRIVATE ggml-base vcsm)
