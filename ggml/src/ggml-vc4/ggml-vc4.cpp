@@ -7,7 +7,10 @@
 #include <ctime>
 #include <stdint.h>
 #include <vector>
+#include <algorithm>
 #include <interface/vcsm/user-vcsm.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 extern "C" {
 #include "qpu_mem.h"
@@ -56,6 +59,11 @@ struct ggml_backend_vc4_context {
     struct qpu_buffer b_code_q8_0;
     struct qpu_buffer b_scratch;
     std::vector<vc4_weight_cache *> caches;
+    bool head_reservation_attempted = false;
+    uint32_t reserved_head_handle = 0;
+    void * reserved_head_cpu_ptr = NULL;
+    unsigned reserved_head_bus_addr = 0;
+    uint32_t reserved_head_size = 0;
 };
 
 
@@ -161,6 +169,164 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
     int dispatch_count = 0;
     int mulmat_count = 0;
     
+    // 0. Pre-reserve 71.3MB CMA block FIRST for large output head if not reserved yet
+    if (!ctx->head_reservation_attempted) {
+        ctx->head_reservation_attempted = true;
+        ctx->reserved_head_size = 71303168; // 68.0 MiB for Q8 output head (M=65536, K=1024)
+        ctx->reserved_head_handle = vcsm_malloc_cache(ctx->reserved_head_size, VCSM_CACHE_TYPE_HOST, "vc4_w_head_cma");
+        if (ctx->reserved_head_handle) {
+            ctx->reserved_head_cpu_ptr = vcsm_lock(ctx->reserved_head_handle);
+            if (ctx->reserved_head_cpu_ptr) {
+                ctx->reserved_head_bus_addr = vcsm_vc_addr_from_hdl(ctx->reserved_head_handle);
+                if (vc4_debug) {
+                    fprintf(stderr, "VC4: Reserved 71.3MB CMA block FIRST for output head (handle=%u, bus_addr=0x%x)\n",
+                            ctx->reserved_head_handle, ctx->reserved_head_bus_addr);
+                }
+            } else {
+                vcsm_free(ctx->reserved_head_handle);
+                ctx->reserved_head_handle = 0;
+            }
+        }
+    }
+
+    // Pre-allocate weight caches in size-descending order for graph node weights
+    std::vector<struct ggml_tensor *> uncached_weights;
+    for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
+        struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * src = node->src[j];
+            if (src && (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q8_0)) {
+                if (src->extra == NULL) {
+                    bool found = false;
+                    for (auto * w : uncached_weights) {
+                        if (w == src) { found = true; break; }
+                    }
+                    if (!found) uncached_weights.push_back(src);
+                }
+            }
+        }
+    }
+    
+    if (!uncached_weights.empty()) {
+        std::sort(uncached_weights.begin(), uncached_weights.end(), [](const struct ggml_tensor * a, const struct ggml_tensor * b) {
+            bool a_q8 = a->type == GGML_TYPE_Q8_0;
+            int64_t a_M_padded = (a->ne[1] + 15) & ~15;
+            int64_t a_num_blocks = a->ne[0] / 32;
+            uint64_t a_cache_size = a_M_padded * a_num_blocks * (a_q8 ? 32 : 16) + a_M_padded * a_num_blocks * 2;
+            uint64_t a_total = (uint64_t)a->ne[2] * a->ne[3] * a_cache_size;
+
+            bool b_q8 = b->type == GGML_TYPE_Q8_0;
+            int64_t b_M_padded = (b->ne[1] + 15) & ~15;
+            int64_t b_num_blocks = b->ne[0] / 32;
+            uint64_t b_cache_size = b_M_padded * b_num_blocks * (b_q8 ? 32 : 16) + b_M_padded * b_num_blocks * 2;
+            uint64_t b_total = (uint64_t)b->ne[2] * b->ne[3] * b_cache_size;
+
+            return a_total > b_total; // Largest first!
+        });
+        
+        for (struct ggml_tensor * weight : uncached_weights) {
+            bool is_q8 = weight->type == GGML_TYPE_Q8_0;
+            int M = weight->ne[1];
+            int K = weight->ne[0];
+            int num_blocks = K / 32;
+            int M_padded = (M + 15) & ~15;
+            uint32_t quants_per_block = is_q8 ? 32 : 16;
+            uint32_t quants_size = M_padded * num_blocks * quants_per_block;
+            uint32_t scales_size = M_padded * num_blocks * 2;
+            uint32_t layer_cache_size = quants_size + scales_size;
+            uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
+            
+            vc4_weight_cache * cache = new vc4_weight_cache;
+            memset(cache, 0, sizeof(*cache));
+            
+            if (total_cache_size == ctx->reserved_head_size && ctx->reserved_head_handle != 0) {
+                cache->cma_handle = ctx->reserved_head_handle;
+                cache->cma_cpu_ptr = ctx->reserved_head_cpu_ptr;
+                cache->cma_bus_addr = ctx->reserved_head_bus_addr;
+                cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
+                cache->is_cma = true;
+                ctx->reserved_head_handle = 0; // Claimed!
+                if (vc4_debug) {
+                    fprintf(stderr, "VC4: Claimed reserved 71.3MB CMA block for output head (shape=[%lld,%lld])\n",
+                            (long long)weight->ne[0], (long long)weight->ne[1]);
+                }
+            } else {
+                cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
+                if (cache->cma_handle) {
+                    cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+                    if (cache->cma_cpu_ptr) {
+                        cache->is_cma = true;
+                        cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
+                        cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
+                        if (vc4_debug) {
+                            fprintf(stderr, "VC4: Pre-alloc CMA weight success size=%u handle=%u bus_addr=0x%x (shape=[%lld,%lld])\n",
+                                    total_cache_size, cache->cma_handle, cache->cma_bus_addr, (long long)weight->ne[0], (long long)weight->ne[1]);
+                        }
+                    } else {
+                        vcsm_free(cache->cma_handle);
+                        cache->cma_handle = 0;
+                    }
+                }
+            }
+            
+            if (!cache->is_cma) {
+                struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
+                if (gpu_buf.arm_addr != NULL) {
+                    cache->is_gpu = true;
+                    cache->gpu_buf = gpu_buf;
+                } else {
+                    cache->is_gpu = false;
+                    cache->cpu_ptr = malloc(total_cache_size);
+                }
+            }
+            
+            uint8_t * cached_data = cache->is_cma ? (uint8_t *)cache->cma_cpu_ptr :
+                                    (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr);
+            
+            for (int w3 = 0; w3 < weight->ne[3]; w3++) {
+                for (int w2 = 0; w2 < weight->ne[2]; w2++) {
+                    uint8_t * current_cache = cached_data + (w3 * weight->ne[2] + w2) * layer_cache_size;
+                    uint8_t * cached_quants = current_cache;
+                    uint16_t * cached_scales = (uint16_t *)(current_cache + quants_size);
+                    const uint8_t * src_weight_base = (const uint8_t *)weight->data + w2 * weight->nb[2] + w3 * weight->nb[3];
+                    for (int r = 0; r < M; r++) {
+                        for (int b = 0; b < num_blocks; b++) {
+                            const uint8_t * block_ptr = src_weight_base + r * weight->nb[1] + b * weight->nb[0];
+                            int dst_idx = r * num_blocks + b;
+                            cached_scales[dst_idx] = *(const uint16_t *)block_ptr;
+                            const uint8_t * qs = block_ptr + 2;
+                            if (is_q8) {
+                                uint8_t * dst_qs = &cached_quants[dst_idx * 32];
+                                for (int i = 0; i < 32; i++) dst_qs[i] = (uint8_t)((int8_t)qs[i] + 128);
+                            } else {
+                                uint8_t * dst_qs = &cached_quants[dst_idx * 16];
+                                for (int i = 0; i < 8; i++) {
+                                    dst_qs[i] = (qs[i*2] & 0xF) | ((qs[i*2+1] & 0xF) << 4);
+                                    dst_qs[i+8] = ((qs[i*2] >> 4) & 0xF) | (qs[i*2+1] & 0xF0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (cache->is_cma) {
+                vcsm_unlock_ptr(cache->cma_cpu_ptr);
+                cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+            }
+            weight->extra = cache;
+            ctx->caches.push_back(cache);
+            if (weight->data) {
+                uintptr_t addr = (uintptr_t)weight->data;
+                long page_sz = sysconf(_SC_PAGESIZE);
+                uintptr_t p_start = (addr + page_sz - 1) & ~(page_sz - 1);
+                uintptr_t p_end   = (addr + ggml_nbytes(weight)) & ~(page_sz - 1);
+                if (p_end > p_start) {
+                    madvise((void *)p_start, p_end - p_start, MADV_DONTNEED);
+                }
+            }
+        }
+    }
+    
     for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         
@@ -236,90 +402,6 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                     
                     if (i02 != last_i02 || i03 != last_i03) {
                     cache = (vc4_weight_cache *)weight->extra;
-                    if (cache == NULL) {
-                        uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
-                        
-                        cache = new vc4_weight_cache;
-                        memset(cache, 0, sizeof(*cache));
-                        
-                        // 1. Try allocating via VCSM-CMA first (true zero-copy)
-                        cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
-                        if (cache->cma_handle) {
-                            cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
-                            if (cache->cma_cpu_ptr) {
-                                cache->is_cma = true;
-                                cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
-                                cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
-                                if (vc4_debug) {
-                                    fprintf(stderr, "VC4: CMA weight alloc success size=%u handle=%u bus_addr=0x%x\n",
-                                            total_cache_size, cache->cma_handle, cache->cma_bus_addr);
-                                }
-                            } else {
-                                vcsm_free(cache->cma_handle);
-                                cache->cma_handle = 0;
-                            }
-                        }
-
-                        // 2. Fallback to GPU memory (Strategy B)
-                        if (!cache->is_cma) {
-                            struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
-                            if (gpu_buf.arm_addr != NULL) {
-                                cache->is_gpu = true;
-                                cache->gpu_buf = gpu_buf;
-                            } else {
-                                // 3. Fallback to CPU memory (Strategy A)
-                                cache->is_gpu = false;
-                                cache->cpu_ptr = malloc(total_cache_size);
-                                if (!cache->cpu_ptr) {
-                                    fprintf(stderr, "VC4: malloc failed for weight cache (%u bytes)\n", total_cache_size);
-                                    delete cache;
-                                    return GGML_STATUS_FAILED;
-                                }
-                            }
-                        }
-                        
-                        uint8_t * cached_data = cache->is_cma ? (uint8_t *)cache->cma_cpu_ptr :
-                                                (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr);
-                        
-                        for (int w3 = 0; w3 < weight->ne[3]; w3++) {
-                            for (int w2 = 0; w2 < weight->ne[2]; w2++) {
-                                uint8_t * current_cache = cached_data + (w3 * weight->ne[2] + w2) * layer_cache_size;
-                                uint8_t * cached_quants = current_cache;
-                                uint16_t * cached_scales = (uint16_t *)(current_cache + quants_size);
-                                
-                                const uint8_t * src_weight_base = (const uint8_t *)weight->data + w2 * weight->nb[2] + w3 * weight->nb[3];
-                                for (int r = 0; r < M; r++) {
-                                    for (int b = 0; b < num_blocks; b++) {
-                                        const uint8_t * block_ptr = src_weight_base + r * weight->nb[1] + b * weight->nb[0];
-                                        int dst_idx = r * num_blocks + b;
-                                        cached_scales[dst_idx] = *(const uint16_t *)block_ptr;
-                                        
-                                        const uint8_t * qs = block_ptr + 2;
-                                        if (is_q8) {
-                                            uint8_t * dst_qs = &cached_quants[dst_idx * 32];
-                                            for (int i = 0; i < 32; i++) {
-                                                dst_qs[i] = (uint8_t)((int8_t)qs[i] + 128);
-                                            }
-                                        } else {
-                                            uint8_t * dst_qs = &cached_quants[dst_idx * 16];
-                                            for (int i = 0; i < 8; i++) {
-                                                dst_qs[i] = (qs[i*2] & 0xF) | ((qs[i*2+1] & 0xF) << 4);
-                                                dst_qs[i+8] = ((qs[i*2] >> 4) & 0xF) | (qs[i*2+1] & 0xF0);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // Clean CPU cache if using CMA
-                        if (cache->is_cma) {
-                            vcsm_unlock_ptr(cache->cma_cpu_ptr);
-                            cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
-                        }
-                        
-                        weight->extra = cache;
-                        ctx->caches.push_back(cache);
                     }
                     
                     uint32_t layer_cache_size = quants_size + scales_size;
@@ -338,7 +420,6 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                     
                     last_i02 = i02;
                     last_i03 = i03;
-                    }
 
  
                     for (int i1 = 0; i1 < N; i1++) {
@@ -430,6 +511,29 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                         (unsigned long long)qpu_dispatches,
                         (double)out_copy_us/1000,
                         (unsigned long long)qpu_timeouts);
+            }
+        } else if (node->op == GGML_OP_GET_ROWS) {
+            struct ggml_tensor * weight = node->src[0];
+            struct ggml_tensor * inp = node->src[1];
+            struct ggml_tensor * out = node;
+            
+            vc4_weight_cache * cache = (vc4_weight_cache *)weight->extra;
+            const uint8_t * src_base = cache && cache->is_cma && cache->cma_cpu_ptr ? (const uint8_t *)cache->cma_cpu_ptr : (const uint8_t *)weight->data;
+            
+            int64_t K = weight->ne[0];
+            int64_t N = ggml_nelements(inp);
+            size_t row_size = ggml_row_size(weight->type, K);
+            
+            const int32_t * ids = (const int32_t *)inp->data;
+            uint8_t * dst = (uint8_t *)out->data;
+            
+            for (int64_t r = 0; r < N; r++) {
+                int32_t id = ids[r];
+                memcpy(dst + r * row_size, src_base + id * row_size, row_size);
+            }
+            if (vc4_debug) {
+                fprintf(stderr, "VC4 GET_ROWS: weight shape=[%lld,%lld] N=%lld\n",
+                        (long long)weight->ne[0], (long long)weight->ne[1], (long long)N);
             }
         } else if (node->op != GGML_OP_NONE && node->op != GGML_OP_RESHAPE && 
                    node->op != GGML_OP_VIEW && node->op != GGML_OP_PERMUTE && 
