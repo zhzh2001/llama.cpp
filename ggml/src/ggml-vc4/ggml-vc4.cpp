@@ -18,13 +18,21 @@ extern "C" {
 #include "qpu_mailbox.h"
 }
 
+struct vc4_cma_chunk {
+    unsigned int handle;
+    unsigned int vc_handle;
+    unsigned int bus_addr;
+    void * cpu_ptr;
+    uint32_t size;
+};
+
 // VC4 Weight Cache for Zero-Copy / Streaming Hybrid
 struct vc4_weight_cache {
     bool is_cma;
-    unsigned int cma_handle;
-    unsigned int cma_vc_handle;
-    unsigned int cma_bus_addr;
-    void * cma_cpu_ptr;
+    std::vector<vc4_cma_chunk> cma_chunks;
+    int rows_per_chunk;
+    int num_chunks_per_matrix;
+    uint32_t chunk_quants_size;
 
     bool is_gpu;
     struct qpu_buffer gpu_buf;
@@ -33,11 +41,13 @@ struct vc4_weight_cache {
 
 static void vc4_weight_cache_free(vc4_weight_cache * cache, int mb) {
     if (cache->is_cma) {
-        if (cache->cma_cpu_ptr) {
-            vcsm_unlock_hdl(cache->cma_handle);
-        }
-        if (cache->cma_handle) {
-            vcsm_free(cache->cma_handle);
+        for (auto & chunk : cache->cma_chunks) {
+            if (chunk.cpu_ptr) {
+                vcsm_unlock_hdl(chunk.handle);
+            }
+            if (chunk.handle) {
+                vcsm_free(chunk.handle);
+            }
         }
     } else if (cache->is_gpu) {
         if (cache->gpu_buf.arm_addr) {
@@ -211,27 +221,66 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             uint32_t layer_cache_size = quants_size + scales_size;
             uint32_t total_cache_size = weight->ne[2] * weight->ne[3] * layer_cache_size;
             
+            // Slice matrix rows into chunks so no single CMA allocation exceeds 8 MB
+            int bytes_per_row = num_blocks * quants_per_block + num_blocks * 2;
+            int rows_per_chunk = (8 * 1024 * 1024) / bytes_per_row;
+            rows_per_chunk = (rows_per_chunk / 192) * 192; // align to dispatch size (192 rows)
+            if (rows_per_chunk > M_padded || rows_per_chunk == 0) rows_per_chunk = M_padded;
+            
+            int num_chunks_per_matrix = (M_padded + rows_per_chunk - 1) / rows_per_chunk;
+            uint32_t chunk_quants_size = rows_per_chunk * num_blocks * quants_per_block;
+            
             vc4_weight_cache * cache = new vc4_weight_cache;
             memset(cache, 0, sizeof(*cache));
+            cache->rows_per_chunk = rows_per_chunk;
+            cache->num_chunks_per_matrix = num_chunks_per_matrix;
+            cache->chunk_quants_size = chunk_quants_size;
             
-            cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
-            if (cache->cma_handle) {
-                cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
-                if (cache->cma_cpu_ptr) {
-                    cache->is_cma = true;
-                    cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
-                    cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
-                    if (vc4_debug) {
-                        fprintf(stderr, "VC4: Pre-alloc CMA weight success size=%u handle=%u bus_addr=0x%x (shape=[%lld,%lld])\n",
-                                total_cache_size, cache->cma_handle, cache->cma_bus_addr, (long long)weight->ne[0], (long long)weight->ne[1]);
+            bool all_cma_success = true;
+            std::vector<vc4_cma_chunk> cma_chunks;
+            
+            for (int w3 = 0; w3 < weight->ne[3]; w3++) {
+                for (int w2 = 0; w2 < weight->ne[2]; w2++) {
+                    for (int ch = 0; ch < num_chunks_per_matrix; ch++) {
+                        int ch_r_count = std::min(rows_per_chunk, M_padded - ch * rows_per_chunk);
+                        uint32_t chunk_bytes = ch_r_count * bytes_per_row;
+                        
+                        vc4_cma_chunk chunk = {0};
+                        chunk.size = chunk_bytes;
+                        chunk.handle = vcsm_malloc_cache(chunk_bytes, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
+                        if (chunk.handle) {
+                            chunk.cpu_ptr = vcsm_lock(chunk.handle);
+                            if (chunk.cpu_ptr) {
+                                chunk.vc_handle = vcsm_vc_hdl_from_hdl(chunk.handle);
+                                chunk.bus_addr = vcsm_vc_addr_from_hdl(chunk.handle);
+                                cma_chunks.push_back(chunk);
+                            } else {
+                                vcsm_free(chunk.handle);
+                                all_cma_success = false;
+                                break;
+                            }
+                        } else {
+                            all_cma_success = false;
+                            break;
+                        }
                     }
-                } else {
-                    vcsm_free(cache->cma_handle);
-                    cache->cma_handle = 0;
+                    if (!all_cma_success) break;
                 }
+                if (!all_cma_success) break;
             }
             
-            if (!cache->is_cma) {
+            if (all_cma_success) {
+                cache->is_cma = true;
+                cache->cma_chunks = cma_chunks;
+                if (vc4_debug) {
+                    fprintf(stderr, "VC4: Pre-alloc CMA weight success total_size=%u in %zu chunks (shape=[%lld,%lld])\n",
+                            total_cache_size, cma_chunks.size(), (long long)weight->ne[0], (long long)weight->ne[1]);
+                }
+            } else {
+                for (auto & chunk : cma_chunks) {
+                    if (chunk.cpu_ptr) vcsm_unlock_hdl(chunk.handle);
+                    if (chunk.handle) vcsm_free(chunk.handle);
+                }
                 struct qpu_buffer gpu_buf = qpu_mem_alloc(ctx->mb, total_cache_size);
                 if (gpu_buf.arm_addr != NULL) {
                     cache->is_gpu = true;
@@ -242,19 +291,27 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                 }
             }
             
-            uint8_t * cached_data = cache->is_cma ? (uint8_t *)cache->cma_cpu_ptr :
-                                    (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr);
-            
             for (int w3 = 0; w3 < weight->ne[3]; w3++) {
                 for (int w2 = 0; w2 < weight->ne[2]; w2++) {
-                    uint8_t * current_cache = cached_data + (w3 * weight->ne[2] + w2) * layer_cache_size;
-                    uint8_t * cached_quants = current_cache;
-                    uint16_t * cached_scales = (uint16_t *)(current_cache + quants_size);
                     const uint8_t * src_weight_base = (const uint8_t *)weight->data + w2 * weight->nb[2] + w3 * weight->nb[3];
                     for (int r = 0; r < M; r++) {
+                        int ch = r / rows_per_chunk;
+                        int r_in_ch = r % rows_per_chunk;
+                        int ch_idx = (w3 * weight->ne[2] + w2) * num_chunks_per_matrix + ch;
+                        
+                        int ch_r_count = std::min(rows_per_chunk, M_padded - ch * rows_per_chunk);
+                        uint32_t ch_quants_bytes = ch_r_count * num_blocks * quants_per_block;
+                        
+                        uint8_t * chunk_base = cache->is_cma ? (uint8_t *)cache->cma_chunks[ch_idx].cpu_ptr :
+                                              (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr + ((w3 * weight->ne[2] + w2) * layer_cache_size + ch * rows_per_chunk * bytes_per_row) :
+                                                               (uint8_t *)cache->cpu_ptr + ((w3 * weight->ne[2] + w2) * layer_cache_size + ch * rows_per_chunk * bytes_per_row));
+                        
+                        uint8_t * cached_quants = chunk_base;
+                        uint16_t * cached_scales = (uint16_t *)(chunk_base + (cache->is_cma ? ch_quants_bytes : quants_size));
+                        
                         for (int b = 0; b < num_blocks; b++) {
                             const uint8_t * block_ptr = src_weight_base + r * weight->nb[1] + b * weight->nb[0];
-                            int dst_idx = r * num_blocks + b;
+                            int dst_idx = r_in_ch * num_blocks + b;
                             cached_scales[dst_idx] = *(const uint16_t *)block_ptr;
                             const uint8_t * qs = block_ptr + 2;
                             if (is_q8) {
@@ -272,8 +329,10 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                 }
             }
             if (cache->is_cma) {
-                vcsm_unlock_ptr(cache->cma_cpu_ptr);
-                cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+                for (auto & chunk : cache->cma_chunks) {
+                    vcsm_unlock_ptr(chunk.cpu_ptr);
+                    chunk.cpu_ptr = vcsm_lock(chunk.handle);
+                }
             }
             weight->extra = cache;
             ctx->caches.push_back(cache);
@@ -405,10 +464,26 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                             if (active_qpus > qpus) active_qpus = qpus;
                             int dispatch_rows = active_qpus * rows_per_qpu;
                             
-                            unsigned this_bus_quants = cur_bus_quants;
-                            unsigned this_bus_scales = cur_bus_scales;
+                            unsigned this_bus_quants = 0;
+                            unsigned this_bus_scales = 0;
                             
-                            if (!cache->is_cma && !cache->is_gpu) {
+                            if (cache->is_cma) {
+                                int ch = r_base / cache->rows_per_chunk;
+                                int r_in_ch = r_base % cache->rows_per_chunk;
+                                int ch_idx = (i03 * weight->ne[2] + i02) * cache->num_chunks_per_matrix + ch;
+                                int ch_r_count = std::min(cache->rows_per_chunk, M_padded - ch * cache->rows_per_chunk);
+                                uint32_t ch_quants_bytes = ch_r_count * num_blocks * quants_per_block;
+                                
+                                unsigned chunk_bus_quants = cache->cma_chunks[ch_idx].bus_addr;
+                                unsigned chunk_bus_scales = chunk_bus_quants + ch_quants_bytes;
+                                
+                                this_bus_quants = chunk_bus_quants - (r_base - r_in_ch) * num_blocks * quants_per_block;
+                                this_bus_scales = chunk_bus_scales - (r_base - r_in_ch) * num_blocks * 2;
+                            } else if (cache->is_gpu) {
+                                uint32_t offset_in_cache = (i03 * weight->ne[2] + i02) * layer_cache_size;
+                                this_bus_quants = cache->gpu_buf.bus_addr + offset_in_cache;
+                                this_bus_scales = cache->gpu_buf.bus_addr + offset_in_cache + quants_size;
+                            } else {
                                 unsigned fallback_offset = base_scratch_offset;
                                 
                                 unsigned bus_quants = ctx->b_scratch.bus_addr + fallback_offset;
