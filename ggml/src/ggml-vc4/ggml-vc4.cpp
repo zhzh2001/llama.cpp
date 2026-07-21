@@ -59,11 +59,6 @@ struct ggml_backend_vc4_context {
     struct qpu_buffer b_code_q8_0;
     struct qpu_buffer b_scratch;
     std::vector<vc4_weight_cache *> caches;
-    bool head_reservation_attempted = false;
-    uint32_t reserved_head_handle = 0;
-    void * reserved_head_cpu_ptr = NULL;
-    unsigned reserved_head_bus_addr = 0;
-    uint32_t reserved_head_size = 0;
 };
 
 
@@ -169,26 +164,6 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
     int dispatch_count = 0;
     int mulmat_count = 0;
     
-    // 0. Pre-reserve 71.3MB CMA block FIRST for large output head if not reserved yet
-    if (!ctx->head_reservation_attempted) {
-        ctx->head_reservation_attempted = true;
-        ctx->reserved_head_size = 71303168; // 68.0 MiB for Q8 output head (M=65536, K=1024)
-        ctx->reserved_head_handle = vcsm_malloc_cache(ctx->reserved_head_size, VCSM_CACHE_TYPE_HOST, "vc4_w_head_cma");
-        if (ctx->reserved_head_handle) {
-            ctx->reserved_head_cpu_ptr = vcsm_lock(ctx->reserved_head_handle);
-            if (ctx->reserved_head_cpu_ptr) {
-                ctx->reserved_head_bus_addr = vcsm_vc_addr_from_hdl(ctx->reserved_head_handle);
-                if (vc4_debug) {
-                    fprintf(stderr, "VC4: Reserved 71.3MB CMA block FIRST for output head (handle=%u, bus_addr=0x%x)\n",
-                            ctx->reserved_head_handle, ctx->reserved_head_bus_addr);
-                }
-            } else {
-                vcsm_free(ctx->reserved_head_handle);
-                ctx->reserved_head_handle = 0;
-            }
-        }
-    }
-
     // Pre-allocate weight caches in size-descending order for graph node weights
     std::vector<struct ggml_tensor *> uncached_weights;
     for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
@@ -239,33 +214,20 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             vc4_weight_cache * cache = new vc4_weight_cache;
             memset(cache, 0, sizeof(*cache));
             
-            if (total_cache_size == ctx->reserved_head_size && ctx->reserved_head_handle != 0) {
-                cache->cma_handle = ctx->reserved_head_handle;
-                cache->cma_cpu_ptr = ctx->reserved_head_cpu_ptr;
-                cache->cma_bus_addr = ctx->reserved_head_bus_addr;
-                cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
-                cache->is_cma = true;
-                ctx->reserved_head_handle = 0; // Claimed!
-                if (vc4_debug) {
-                    fprintf(stderr, "VC4: Claimed reserved 71.3MB CMA block for output head (shape=[%lld,%lld])\n",
-                            (long long)weight->ne[0], (long long)weight->ne[1]);
-                }
-            } else {
-                cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
-                if (cache->cma_handle) {
-                    cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
-                    if (cache->cma_cpu_ptr) {
-                        cache->is_cma = true;
-                        cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
-                        cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
-                        if (vc4_debug) {
-                            fprintf(stderr, "VC4: Pre-alloc CMA weight success size=%u handle=%u bus_addr=0x%x (shape=[%lld,%lld])\n",
-                                    total_cache_size, cache->cma_handle, cache->cma_bus_addr, (long long)weight->ne[0], (long long)weight->ne[1]);
-                        }
-                    } else {
-                        vcsm_free(cache->cma_handle);
-                        cache->cma_handle = 0;
+            cache->cma_handle = vcsm_malloc_cache(total_cache_size, VCSM_CACHE_TYPE_HOST, "vc4_w_cma");
+            if (cache->cma_handle) {
+                cache->cma_cpu_ptr = vcsm_lock(cache->cma_handle);
+                if (cache->cma_cpu_ptr) {
+                    cache->is_cma = true;
+                    cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
+                    cache->cma_bus_addr = vcsm_vc_addr_from_hdl(cache->cma_handle);
+                    if (vc4_debug) {
+                        fprintf(stderr, "VC4: Pre-alloc CMA weight success size=%u handle=%u bus_addr=0x%x (shape=[%lld,%lld])\n",
+                                total_cache_size, cache->cma_handle, cache->cma_bus_addr, (long long)weight->ne[0], (long long)weight->ne[1]);
                     }
+                } else {
+                    vcsm_free(cache->cma_handle);
+                    cache->cma_handle = 0;
                 }
             }
             
@@ -426,8 +388,12 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                         // Copy activation for this batch
                         const char * src_act_base = (const char *)act->data + i1 * act->nb[1] + i2 * act->nb[2] + i3 * act->nb[3];
                         uint64_t ac_start = get_time_us();
-                        for (int k = 0; k < K; k++) {
-                            arm_act[k] = *(const float *)(src_act_base + k * act->nb[0]);
+                        if (ggml_is_contiguous(act)) {
+                            memcpy(arm_act, src_act_base, K * sizeof(float));
+                        } else {
+                            for (int k = 0; k < K; k++) {
+                                arm_act[k] = *(const float *)(src_act_base + k * act->nb[0]);
+                            }
                         }
                         act_copy_us += get_time_us() - ac_start;
                         
