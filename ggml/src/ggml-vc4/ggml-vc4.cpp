@@ -327,8 +327,13 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
         }
     }
     
+    const struct ggml_tensor * last_act = NULL;
     for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        
+        if (node->op != GGML_OP_MUL_MAT) {
+            last_act = NULL;
+        }
         
         if (node->op == GGML_OP_MUL_MAT && (node->src[0]->type == GGML_TYPE_Q4_0 || node->src[0]->type == GGML_TYPE_Q8_0)) {
             struct ggml_tensor * weight = node->src[0];
@@ -371,7 +376,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             
             unsigned bus_unif = ctx->b_scratch.bus_addr + offset;
             unsigned * arm_unif = (unsigned *)((uint8_t *)ctx->b_scratch.arm_addr + offset);
-            offset = (offset + 12 * 5 * 4 + 3) & ~3;
+            offset = (offset + 512 * 5 * sizeof(unsigned) + 3) & ~3;
             
             GGML_ASSERT(offset <= 4 * 1024 * 1024 && "VC4 scratch buffer overflow");
             
@@ -423,13 +428,16 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
 
  
                     for (int i1 = 0; i1 < N; i1++) {
-                        // Copy activation for this batch
-                        const char * src_act_base = (const char *)act->data + i1 * act->nb[1] + i2 * act->nb[2] + i3 * act->nb[3];
-                        uint64_t ac_start = get_time_us();
-                        for (int k = 0; k < K; k++) {
-                            arm_act[k] = *(const float *)(src_act_base + k * act->nb[0]);
+                        // Copy activation for this batch (cached if act == last_act)
+                        if (act != last_act) {
+                            const char * src_act_base = (const char *)act->data + i1 * act->nb[1] + i2 * act->nb[2] + i3 * act->nb[3];
+                            uint64_t ac_start = get_time_us();
+                            for (int k = 0; k < K; k++) {
+                                arm_act[k] = *(const float *)(src_act_base + k * act->nb[0]);
+                            }
+                            act_copy_us += get_time_us() - ac_start;
+                            last_act = act;
                         }
-                        act_copy_us += get_time_us() - ac_start;
                         
                         // Dispatch to QPU
                         uint64_t qpu_start = get_time_us();
