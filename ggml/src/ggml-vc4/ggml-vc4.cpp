@@ -318,11 +318,11 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             if (weight->data) {
                 uintptr_t addr = (uintptr_t)weight->data;
                 long page_sz = sysconf(_SC_PAGESIZE);
-                uintptr_t p_start = (addr + page_sz - 1) & ~(page_sz - 1);
-                uintptr_t p_end   = (addr + ggml_nbytes(weight)) & ~(page_sz - 1);
-                if (p_end > p_start) {
-                    madvise((void *)p_start, p_end - p_start, MADV_DONTNEED);
-                }
+                uintptr_t p_start = addr & ~(page_sz - 1);
+                size_t p_off = addr - p_start;
+                size_t w_bytes = ggml_nbytes(weight);
+                size_t p_len = (w_bytes + p_off + page_sz - 1) & ~(page_sz - 1);
+                madvise((void *)p_start, p_len, MADV_DONTNEED);
             }
         }
     }
