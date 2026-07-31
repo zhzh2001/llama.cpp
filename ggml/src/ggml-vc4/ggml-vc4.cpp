@@ -20,6 +20,8 @@ extern "C" {
 
 // VC4 Weight Cache for Zero-Copy / Streaming Hybrid
 struct vc4_weight_cache {
+    struct ggml_tensor * weight;
+
     bool is_cma;
     unsigned int cma_handle;
     unsigned int cma_vc_handle;
@@ -32,6 +34,10 @@ struct vc4_weight_cache {
 };
 
 static void vc4_weight_cache_free(vc4_weight_cache * cache, int mb) {
+    if (cache->weight && cache->weight->extra == cache) {
+        cache->weight->extra = NULL;
+    }
+
     if (cache->is_cma) {
         if (cache->cma_cpu_ptr) {
             vcsm_unlock_hdl(cache->cma_handle);
@@ -149,6 +155,12 @@ static void ggml_backend_vc4_free(ggml_backend_t backend) {
         for (vc4_weight_cache * cache : ctx->caches) {
             vc4_weight_cache_free(cache, ctx->mb);
         }
+        if (ctx->reserved_head_handle) {
+            if (ctx->reserved_head_cpu_ptr) {
+                vcsm_unlock_hdl(ctx->reserved_head_handle);
+            }
+            vcsm_free(ctx->reserved_head_handle);
+        }
         if (ctx->b_scratch.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_scratch);
         if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
         if (ctx->b_code_q8_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q8_0);
@@ -238,6 +250,7 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             
             vc4_weight_cache * cache = new vc4_weight_cache;
             memset(cache, 0, sizeof(*cache));
+            cache->weight = weight;
             
             if (total_cache_size == ctx->reserved_head_size && ctx->reserved_head_handle != 0) {
                 cache->cma_handle = ctx->reserved_head_handle;
@@ -246,6 +259,8 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
                 cache->cma_vc_handle = vcsm_vc_hdl_from_hdl(cache->cma_handle);
                 cache->is_cma = true;
                 ctx->reserved_head_handle = 0; // Claimed!
+                ctx->reserved_head_cpu_ptr = NULL;
+                ctx->reserved_head_bus_addr = 0;
                 if (vc4_debug) {
                     fprintf(stderr, "VC4: Claimed reserved 71.3MB CMA block for output head (shape=[%lld,%lld])\n",
                             (long long)weight->ne[0], (long long)weight->ne[1]);
@@ -282,6 +297,11 @@ static enum ggml_status ggml_backend_vc4_graph_compute(ggml_backend_t backend, s
             
             uint8_t * cached_data = cache->is_cma ? (uint8_t *)cache->cma_cpu_ptr :
                                     (cache->is_gpu ? (uint8_t *)cache->gpu_buf.arm_addr : (uint8_t *)cache->cpu_ptr);
+            if (!cached_data) {
+                fprintf(stderr, "VC4: Failed to allocate weight cache (%u bytes)\n", total_cache_size);
+                vc4_weight_cache_free(cache, ctx->mb);
+                return GGML_STATUS_FAILED;
+            }
             
             for (int w3 = 0; w3 < weight->ne[3]; w3++) {
                 for (int w2 = 0; w2 < weight->ne[2]; w2++) {
