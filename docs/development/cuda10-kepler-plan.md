@@ -47,9 +47,16 @@ Run this from `/workspace/llama.cpp` inside the CUDA 10.2 container:
 | Qwen3.5-0.8B UD-Q4_K_XL | 25/25 layers on CUDA | Pass |
 | LFM2.5-350M Q4_K_M | 17/17 layers on CUDA | Pass |
 | Gemma 4 E2B QAT UD-Q4_K_XL | 1/36 layers on CUDA | Load and short decode pass |
-| Deterministic Qwen3.5 CPU/CUDA comparison | Seed 42, temperature 0 | Identical generated text |
+| Gemma 4 Jinja chat template | 1/36 layers on CUDA, `--jinja` | Returns `4` and end-of-text |
+| Deterministic Qwen3.5 CPU/CUDA comparison | Seed 42, temperature 0, 64 tokens | No errors or NaNs; text diverges late |
+| Deterministic LFM2.5 CPU/CUDA comparison | Seed 42, temperature 0, 64 tokens | No errors or NaNs; text diverges |
 | Backend ops: SSM_CONV, GATED_DELTA_NET, ROPE, SOFT_MAX | CUDA0 versus CPU | 721/721 pass |
-| MUL_MAT with Q4_0, Q4_K, and Q6_K weights | CUDA0 versus CPU | 100/100 pass |
+| Backend ops: GET_ROWS, CPY, arithmetic, normalization, concat, OUT_PROD | CUDA0 versus CPU | 1115/1115 pass |
+| MUL_MAT with Q4_0, Q4_K, Q5_K, Q6_K, and Q8_0 weights | CUDA0 versus CPU | 158/158 pass |
+| Qwen3.5-2B UD-Q4_K_XL | 4 layers on CUDA | Load and 16-token decode pass |
+| Fixed README sample perplexity | Qwen3.5-0.8B, one 256-token chunk | CPU and CUDA both `1.4777 +/- 0.19720` |
+| CUDA 12.9 regression compile | `sm_75`, host-only build and link | `ggml-cuda` pass |
+| Five-repetition Qwen3.5-0.8B benchmark | CPU versus NVS 510 CUDA | Prompt 17.27 versus 17.44 tok/s; generation 33.47 versus 4.14 tok/s |
 
 Qwen3.5 allocated 522.44 MiB on CUDA and 198.93 MiB on host.
 LFM2.5 allocated 216.41 MiB on CUDA and 52.50 MiB on host.
@@ -60,25 +67,25 @@ With the initial Qwen3.5 settings, CPU measured 78.11 prompt tokens/s and 31.52 
 ## Remaining issues
 
 - The retained CUDA sources still use `if constexpr` in template paths, which CUDA 10.2 accepts as an extension but reports as build warnings.
-- Focused operator tests pass, but F32, F16 storage, Q5_K, Q8_0, `GET_ROWS`, `CPY`, normalization, arithmetic, concat, and quantization coverage is still incomplete.
-- A fixed-sample perplexity comparison and a 64-token deterministic decode comparison have not run yet.
+- CPU and CUDA greedy decoding diverged in both 64-token Qwen3.5 and LFM2.5 samples despite matching perplexity on the fixed README chunk; exact token identity is not certified.
+- F32 and F16 storage matrix cases, quantization kernels, and less common graph operations remain outside the focused matrix above.
+- The perplexity result uses one README chunk, not a standard Wikitext sample.
 - BF16, MXFP4, and NVFP4 CPU fallback behavior has not been tested with an offloaded model and may add substantial host/device transfers.
-- Gemma 4 E2B emitted end-of-text immediately in the raw-prompt smoke test, so output quality and correct chat formatting are not established.
+- Gemma 4 E2B chat formatting now works with `--jinja`, but the short test returned only `4` before end-of-text, so output quality is not established.
 - Qwen3.6-27B partial offload has not run yet because the local quant is about 17 GB.
-- A current CUDA 12 build and HIP build have not been run against the compatibility refactors, so non-legacy regression coverage is incomplete.
+- The CUDA 12.9 build is compile/link tested only; no modern CUDA device is available for runtime testing, and a HIP build has not run.
 - Quantized weights currently use an FP32 conversion plus cuBLAS path on `sm_30`, which is correct for tested models but much slower than the host CPU.
 
 ## Next steps
 
-1. Extend `test-backend-ops` coverage to F32, F16 storage, Q5_K, and Q8_0 with focused checks for `MUL_MAT`, `GET_ROWS`, `CPY`, arithmetic, RMS norm, concat, and quantization.
-2. Run deterministic 64-token CPU/CUDA comparisons and require no NaNs, CUDA errors, or token divergence for the certified model set.
-3. Run a fixed text perplexity comparison and target a relative CPU/CUDA difference no greater than `1e-3`.
-4. Validate Gemma 4 E2B with its chat template, then test Qwen3.5-2B and Qwen3.6-27B with measured partial offload.
-5. Replace the remaining required `if constexpr` extensions in the retained legacy source slice and make the CUDA 10.2 build warning set reviewable.
-6. Run a current CUDA build to check that the shared C++14 refactors preserve modern backend behavior.
-7. Record `llama-bench` JSON for CPU-only and CUDA prompt and generation workloads over five repetitions, then compare achieved throughput with the NVS 510 FP32 and memory-bandwidth limits.
-8. Investigate a Kepler-safe quantized matrix-vector path only after correctness is established; DP4A MMQ and tensor-core kernels remain unavailable on `sm_30`.
-9. Evaluate Fermi and Tesla only after the Kepler milestone; they require older toolchains and different warp collectives.
+1. Replace or isolate the remaining `if constexpr` extensions in the retained legacy source slice, then review the CUDA 10.2 warning set.
+2. Diagnose the CPU/CUDA greedy-token divergence with token-level logits while preserving the matching perplexity result.
+3. Repeat perplexity on a fixed Wikitext sample and retain the `1e-3` relative-difference target.
+4. Extend matrix coverage to F16 storage, quantization kernels, and the remaining model-specific graph operations.
+5. Run a longer Gemma 4 chat-template test and test Qwen3.6-27B with a smaller quant or streamed host storage if available.
+6. Run a HIP build and a current CUDA runtime test on a supported modern GPU.
+7. Investigate a Kepler-safe quantized matrix-vector path only after numerical behavior is understood; DP4A MMQ and tensor-core kernels remain unavailable on `sm_30`.
+8. Evaluate Fermi and Tesla only after the Kepler milestone; they require older toolchains and different warp collectives.
 
 ## Maintenance rules
 
