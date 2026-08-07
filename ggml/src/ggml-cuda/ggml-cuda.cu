@@ -1363,13 +1363,11 @@ struct batched_mul_mat_traits;
 template<>
 struct batched_mul_mat_traits<GGML_TYPE_F32> {
     using cuda_type = float;
-    static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
-    static inline const cudaDataType_t data_type = CUDA_R_32F;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_F32;
-    static inline const float alpha = 1.0f;
-    static inline const float beta = 0.0f;
-    static inline const void* get_alpha() { static const float val = alpha; return &val; }
-    static inline const void* get_beta() { static const float val = beta; return &val; }
+    static cublasComputeType_t compute_type() { return CUBLAS_COMPUTE_32F; }
+    static cudaDataType_t data_type() { return CUDA_R_32F; }
+    static ggml_type ggml_type_val() { return GGML_TYPE_F32; }
+    static const void* get_alpha() { static const float val = 1.0f; return &val; }
+    static const void* get_beta() { static const float val = 0.0f; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_fp32_cuda(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp32_nc_cuda(src_type); }
 };
@@ -1377,13 +1375,17 @@ struct batched_mul_mat_traits<GGML_TYPE_F32> {
 template<>
 struct batched_mul_mat_traits<GGML_TYPE_BF16> {
     using cuda_type = nv_bfloat16;
-    static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
-    static inline const cudaDataType_t data_type = CUDA_R_16BF;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_BF16;
-    static inline const float alpha = 1.0f;
-    static inline const float beta = 0.0f;
-    static inline const void* get_alpha() { static const float val = alpha; return &val; }
-    static inline const void* get_beta() { static const float val = beta; return &val; }
+    static cublasComputeType_t compute_type() { return CUBLAS_COMPUTE_32F; }
+    static cudaDataType_t data_type() {
+#ifdef GGML_CUDA_BF16_AVAILABLE
+        return CUDA_R_16BF;
+#else
+        return CUDA_R_16F;
+#endif
+    }
+    static ggml_type ggml_type_val() { return GGML_TYPE_BF16; }
+    static const void* get_alpha() { static const float val = 1.0f; return &val; }
+    static const void* get_beta() { static const float val = 0.0f; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_bf16_cuda(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_bf16_nc_cuda(src_type); }
 };
@@ -1391,13 +1393,11 @@ struct batched_mul_mat_traits<GGML_TYPE_BF16> {
 template<>
 struct batched_mul_mat_traits<GGML_TYPE_F16> {
     using cuda_type = half;
-    static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
-    static inline const cudaDataType_t data_type = CUDA_R_16F;
-    static inline const ggml_type ggml_type_val = GGML_TYPE_F16;
-    static inline const half alpha = 1.0;
-    static inline const half beta = 0.0;
-    static inline const void* get_alpha() { static const half val = alpha; return &val; }
-    static inline const void* get_beta() { static const half val = beta; return &val; }
+    static cublasComputeType_t compute_type() { return CUBLAS_COMPUTE_16F; }
+    static cudaDataType_t data_type() { return CUDA_R_16F; }
+    static ggml_type ggml_type_val() { return GGML_TYPE_F16; }
+    static const void* get_alpha() { static const half val = 1.0f; return &val; }
+    static const void* get_beta() { static const half val = 0.0f; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_fp16_cuda(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
@@ -1496,14 +1496,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
 
-    cublasComputeType_t cu_compute_type = traits::compute_type;
-    cudaDataType_t cu_data_type = traits::data_type;
-    cudaDataType_t cu_data_type_a = traits::data_type;
-    cudaDataType_t cu_data_type_b = traits::data_type;
+    cublasComputeType_t cu_compute_type = traits::compute_type();
+    cudaDataType_t cu_data_type = traits::data_type();
+    cudaDataType_t cu_data_type_a = traits::data_type();
+    cudaDataType_t cu_data_type_b = traits::data_type();
     const void * alpha = traits::get_alpha();
     const void * beta = traits::get_beta();
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const cublasGemmAlgo_t gemm_algo = cc < GGML_CUDA_CC_VOLTA ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
     bool prefer_f32_output = false;
     if (compute_type == GGML_TYPE_F16) {
         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
@@ -1513,12 +1514,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     if (prefer_f32_output) {
         dst_ptr = (char *) dst_ddf;
-        cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
-        cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
+        cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type();
+        cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type();
         alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
         beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
     } else {
-        if constexpr (compute_type == GGML_TYPE_F32) {
+        if (compute_type == GGML_TYPE_F32) {
             dst_ptr = (char *) dst_ddf;  // Direct F32 output
         } else {
             dst_ptr = (char *) dst_temp.alloc(ne_dst);
@@ -1533,6 +1534,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // broadcast factors
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
+    const bool use_legacy_sgemm = cc < GGML_CUDA_CC_PASCAL && cu_data_type == CUDA_R_32F &&
+        cu_data_type_a == CUDA_R_32F && cu_data_type_b == CUDA_R_32F;
 
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
@@ -1552,23 +1555,32 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ne0,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    gemm_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
         const int64_t smb = ne12 == 1 ? s13 : s12;
 
         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
-        // use cublasGemmStridedBatchedEx
-        CUBLAS_CHECK(
-        cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, src0_ptr, cu_data_type_a, s01, sma,     // strideA
-                       src1_ptr, cu_data_type_b, s11, smb,     // strideB
-                beta,   dst_ptr, cu_data_type,   ne0, ne1*ne0, // strideC
-                ne12*ne13,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (use_legacy_sgemm) {
+            CUBLAS_CHECK(
+            cublasSgemmStridedBatched(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int) ne01, (int) ne11, (int) ne10,
+                    (const float *) alpha, (const float *) src0_ptr, (int) s01, sma,
+                                             (const float *) src1_ptr, (int) s11, smb,
+                    (const float *) beta,  (float *) dst_ptr, (int) ne0, ne1*ne0,
+                    (int) (ne12*ne13)));
+        } else {
+            CUBLAS_CHECK(
+            cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, src0_ptr, cu_data_type_a, s01, sma,     // strideA
+                           src1_ptr, cu_data_type_b, s11, smb,     // strideB
+                    beta,   dst_ptr, cu_data_type,   ne0, ne1*ne0, // strideC
+                    ne12*ne13,
+                    cu_compute_type,
+                    gemm_algo));
+        }
     } else {
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
@@ -1598,20 +1610,30 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         CUDA_CHECK(cudaGetLastError());
 
-        CUBLAS_CHECK(
-        cublasGemmBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
-                       (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
-                beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ne0,
-                ne23,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (use_legacy_sgemm) {
+            CUBLAS_CHECK(
+            cublasSgemmBatched(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int) ne01, (int) ne11, (int) ne10,
+                    (const float *) alpha, (const float **) (ptrs_src.get() + 0*ne23), (int) s01,
+                    (const float **) (ptrs_src.get() + 1*ne23), (int) s11,
+                    (const float *) beta, (float **) (ptrs_dst.get() + 0*ne23), (int) ne0,
+                    (int) ne23));
+        } else {
+            CUBLAS_CHECK(
+            cublasGemmBatchedEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
+                           (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
+                    beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ne0,
+                    ne23,
+                    cu_compute_type,
+                    gemm_algo));
+        }
     }
 
     // Convert output back to F32 if needed
     if (cu_data_type != CUDA_R_32F) {
-        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val());
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
 }
@@ -1746,7 +1768,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
-    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+    const bool swapped = ggml_get_op_params_i32(glu, 1);
+    if (swapped) {
         return false;
     }
 
@@ -3905,7 +3928,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 1; i <= concurrent_event->n_streams; ++i) {
                 cudaStream_t stream = cuda_ctx->stream(cuda_ctx->device, i);
-                CUDA_CHECK(cudaStreamWaitEvent(stream, concurrent_event->fork_event));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, concurrent_event->fork_event, 0));
             }
         }
     };
@@ -3918,8 +3941,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
-                for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
-                    should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
+                for (auto it = stream_ctx.concurrent_events.begin(); it != stream_ctx.concurrent_events.end(); ++it) {
+                    should_launch_concurrent_events = should_launch_concurrent_events && it->second.is_valid();
                 }
             }
 
@@ -3932,7 +3955,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     node_to_idx[cgraph->nodes[i]] = i;
                 }
 
-                for (auto & [fork_node, event] : stream_ctx.concurrent_events) {
+                for (auto it = stream_ctx.concurrent_events.begin(); it != stream_ctx.concurrent_events.end(); ++it) {
+                    const ggml_tensor * fork_node = it->first;
+                    auto & event = it->second;
                     // Find positions of all nodes from this event in the current graph
                     std::vector<int> positions;
                     positions.reserve(event.original_order.size());
@@ -3989,7 +4014,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             // Wait on join events of forked streams in the main stream
                             CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
                                                        cuda_ctx->stream(cuda_ctx->device, i)));
-                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
+                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1], 0));
                         }
 
                         is_concurrent_event_active = false;
@@ -4283,7 +4308,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // store {fork_idx, join_idx}
     std::vector<std::pair<int, int>> concurrent_node_ranges;
 
-    for (const auto & [root_node, count] : fan_out) {
+    for (auto it = fan_out.begin(); it != fan_out.end(); ++it) {
+        const ggml_tensor * root_node = it->first;
+        const int count = it->second;
         if (count >= min_fan_out && count <= max_fan_out) {
             const int root_node_idx = node_indices[root_node];
 
@@ -4294,7 +4321,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
 
             bool is_part_of_event = false;
-            for (const auto & [start, end] : concurrent_node_ranges) {
+            for (auto range_it = concurrent_node_ranges.begin(); range_it != concurrent_node_ranges.end(); ++range_it) {
+                const int start = range_it->first;
+                const int end = range_it->second;
                 if (root_node_idx >= start && root_node_idx <= end) {
                     is_part_of_event = true;
                 }
@@ -4736,6 +4765,19 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+#ifdef GGML_CUDA_LEGACY
+    // Legacy CUDA does not support BF16 or FP4 graph execution.
+    if (op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_MXFP4 || op->type == GGML_TYPE_NVFP4) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] &&
+            (op->src[i]->type == GGML_TYPE_BF16 || op->src[i]->type == GGML_TYPE_MXFP4 || op->src[i]->type == GGML_TYPE_NVFP4)) {
+            return false;
+        }
+    }
+#endif
 
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {

@@ -28,6 +28,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -577,54 +578,75 @@ template<block_reduce_method method_t, typename T>
 struct block_reduce_policy;
 
 template <typename T, typename... Ts>
-inline constexpr bool is_any = (std::is_same_v<T, Ts> || ...);
+struct is_any;
 
-template<typename...>
-inline constexpr bool ggml_cuda_dependent_false_v = false;
+template <typename T>
+struct is_any<T> : std::false_type {};
 
-template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
+template <typename T, typename U, typename... Ts>
+struct is_any<T, U, Ts...> : std::integral_constant<bool,
+    std::is_same<T, U>::value || is_any<T, Ts...>::value> {};
+
+template <typename T> struct block_reduce_sum {
     static __device__ T reduce(T val) {
-        if constexpr(is_any<T, float, float2, half2, int>) {
-            return warp_reduce_sum(val);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
-        }
+        static_assert(is_any<T, float, float2, half2, int>::value, "Unsupported type for block reduce sum");
+        return val;
     }
 
     static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
-            return 0.0f;
-        } else if constexpr (std::is_same_v<T, float2>) {
-            return make_float2(0.0f, 0.0f);
-        } else if constexpr (std::is_same_v<T, half2>) {
-            return make_half2(0.0f, 0.0f);
-        } else if constexpr (std::is_same_v<T, int>) {
-            return 0;
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce sum");
-        }
+        static_assert(is_any<T, float, float2, half2, int>::value, "Unsupported type for block reduce sum");
+        return T();
     }
 };
 
-template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
+template <> struct block_reduce_sum<float> {
+    static __device__ float reduce(float val) { return warp_reduce_sum(val); }
+    static __device__ float sentinel() { return 0.0f; }
+};
+
+template <> struct block_reduce_sum<float2> {
+    static __device__ float2 reduce(float2 val) { return warp_reduce_sum(val); }
+    static __device__ float2 sentinel() { return make_float2(0.0f, 0.0f); }
+};
+
+#if defined(FP16_AVAILABLE)
+template <> struct block_reduce_sum<half2> {
+    static __device__ half2 reduce(half2 val) { return warp_reduce_sum(val); }
+    static __device__ half2 sentinel() { return make_half2(0.0f, 0.0f); }
+};
+#endif
+
+template <> struct block_reduce_sum<int> {
+    static __device__ int reduce(int val) { return warp_reduce_sum(val); }
+    static __device__ int sentinel() { return 0; }
+};
+
+template <typename T> struct block_reduce_max {
     static __device__ T reduce(T val) {
-        if constexpr (is_any<T, float, half2>) {
-            return warp_reduce_max(val);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
-        }
+        static_assert(is_any<T, float, half2>::value, "Unsupported type for block reduce max");
+        return val;
     }
 
     static __device__ T sentinel() {
-        if constexpr (std::is_same_v<T, float>) {
-            return -INFINITY;
-        } else if constexpr (std::is_same_v<T, half2>) {
-            return make_half2(-INFINITY, -INFINITY);
-        } else {
-            static_assert(ggml_cuda_dependent_false_v<T>, "Unsupported type for block reduce max");
-        }
+        static_assert(is_any<T, float, half2>::value, "Unsupported type for block reduce max");
+        return T();
     }
 };
+
+template <> struct block_reduce_max<float> {
+    static __device__ float reduce(float val) { return warp_reduce_max(val); }
+    static __device__ float sentinel() { return -INFINITY; }
+};
+
+#if defined(FP16_AVAILABLE)
+template <> struct block_reduce_max<half2> {
+    static __device__ half2 reduce(half2 val) { return warp_reduce_max(val); }
+    static __device__ half2 sentinel() { return make_half2(-INFINITY, -INFINITY); }
+};
+#endif
+
+template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> : block_reduce_sum<T> {};
+template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> : block_reduce_max<T> {};
 
 template <block_reduce_method reduce_method_t, const unsigned int block_size_template = 0, typename T>
 static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
@@ -788,6 +810,56 @@ static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v,
 //     Due to the strict aliasing rule the compiler can do incorrect optimizations if src and dst have different types.
 //     The function is intended for copies between registers and SRAM/VRAM to make the compiler emit the right instructions.
 //     If dst and src point at different address spaces then they are guaranteed to not be aliased.
+template <int nbytes, int alignment>
+struct ggml_cuda_memcpy_alignment_check {
+    static_assert(nbytes % alignment == 0, "bad alignment");
+};
+
+template <int nbytes>
+struct ggml_cuda_memcpy_alignment_check<nbytes, 0> {};
+
+template <int nb_per_cpy>
+struct ggml_cuda_memcpy_op {
+    static __device__ __forceinline__ void copy(void *, const void *, int) {
+        static_assert(nb_per_cpy == -1, "bad nbytes");
+    }
+};
+
+template <>
+struct ggml_cuda_memcpy_op<1> {
+    static __device__ __forceinline__ void copy(void * dst, const void * src, int i) {
+        ((char *) dst)[i] = ((const char *) src)[i];
+    }
+};
+
+template <>
+struct ggml_cuda_memcpy_op<2> {
+    static __device__ __forceinline__ void copy(void * dst, const void * src, int i) {
+        ((short *) dst)[i] = ((const short *) src)[i];
+    }
+};
+
+template <>
+struct ggml_cuda_memcpy_op<4> {
+    static __device__ __forceinline__ void copy(void * dst, const void * src, int i) {
+        ((int *) dst)[i] = ((const int *) src)[i];
+    }
+};
+
+template <>
+struct ggml_cuda_memcpy_op<8> {
+    static __device__ __forceinline__ void copy(void * dst, const void * src, int i) {
+        ((int2 *) dst)[i] = ((const int2 *) src)[i];
+    }
+};
+
+template <>
+struct ggml_cuda_memcpy_op<16> {
+    static __device__ __forceinline__ void copy(void * dst, const void * src, int i) {
+        ((int4 *) dst)[i] = ((const int4 *) src)[i];
+    }
+};
+
 template <int nbytes, int alignment = 0>
 static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ dst, const void * __restrict__ src) {
     static_assert(
@@ -796,26 +868,12 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
         "The intent is for the parameter is only as a workaround if either one of the pointers is not properly aligned. "
         "If you use it to do more bytes per copy than ggml_cuda_max_cpy_bytes() the reads and writes may not be coalesced. "
         "Call ggml_cuda_memcpy_1 in a loop instead.");
-    if constexpr (alignment != 0) {
-        static_assert(nbytes % alignment == 0, "bad alignment");
-    }
+    ggml_cuda_memcpy_alignment_check<nbytes, alignment>();
     constexpr int nb_per_cpy = alignment == 0 ? nbytes : alignment;
 
 #pragma unroll
     for (int i = 0; i < nbytes/nb_per_cpy; ++i) {
-        if constexpr (nb_per_cpy == 1) {
-            ((char *) dst)[i] = ((const char *) src)[i];
-        } else if constexpr (nb_per_cpy == 2) {
-            ((short *) dst)[i] = ((const short *) src)[i];
-        } else if constexpr (nb_per_cpy == 4) {
-            ((int *) dst)[i] = ((const int *) src)[i];
-        } else if constexpr (nb_per_cpy == 8) {
-            ((int2 *) dst)[i] = ((const int2 *) src)[i];
-        } else if constexpr (nb_per_cpy == 16) {
-            ((int4 *) dst)[i] = ((const int4 *) src)[i];
-        } else {
-            static_assert(nbytes == 0 && nbytes == -1, "bad nbytes");
-        }
+        ggml_cuda_memcpy_op<nb_per_cpy>::copy(dst, src, i);
     }
 }
 
@@ -1312,7 +1370,9 @@ struct ggml_cuda_concurrent_event {
         const int64_t       join_start = (int64_t) join_t->data;
         const int64_t       join_end   = join_start + ggml_nbytes(join_t);
 
-        for (const auto & [tensor, stream] : stream_mapping) {
+        for (auto it = stream_mapping.begin(); it != stream_mapping.end(); ++it) {
+            const ggml_tensor * tensor = it->first;
+            const int stream = it->second;
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
             const int64_t       t_start = (int64_t) t->data;
             const int64_t       t_end   = t_start + ggml_nbytes(t);
@@ -1333,7 +1393,9 @@ struct ggml_cuda_concurrent_event {
 
         bool writes_overlap = false;
         bool dependent_srcs = false;
-        for (const auto & [tensor, stream] : stream_mapping) {
+        for (auto it = stream_mapping.begin(); it != stream_mapping.end(); ++it) {
+            const ggml_tensor * tensor = it->first;
+            const int stream = it->second;
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
             const int64_t       t_start = (int64_t) t->data;
             const int64_t       t_end   = t_start + ggml_nbytes(t);
@@ -1455,8 +1517,8 @@ struct ggml_backend_cuda_context {
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
     bool any_cuda_graph_enabled() const {
-        for (const auto & [key, graph] : cuda_graphs) {
-            if (graph && graph->is_enabled()) {
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            if (it->second && it->second->is_enabled()) {
                 return true;
             }
         }
@@ -1465,8 +1527,8 @@ struct ggml_backend_cuda_context {
 
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const {
-        for (const auto & [key, graph] : cuda_graphs) {
-            if (graph && graph->instance != nullptr) {
+        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ++it) {
+            if (it->second && it->second->instance != nullptr) {
                 return true;
             }
         }
@@ -1666,4 +1728,3 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
-

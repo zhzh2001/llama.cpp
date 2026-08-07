@@ -5,7 +5,25 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
-    if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    if (GGML_CUDA_LEGACY)
+        if (CUDAToolkit_VERSION VERSION_LESS "10.2" OR CUDAToolkit_VERSION VERSION_GREATER_EQUAL "10.3")
+            message(FATAL_ERROR "GGML_CUDA_LEGACY requires CUDA 10.2")
+        endif()
+
+        if (CMAKE_VERSION VERSION_LESS "3.21")
+            message(FATAL_ERROR "GGML_CUDA_LEGACY requires CMake 3.21 or newer")
+        endif()
+
+        if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "30-real")
+        elseif (NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "30" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "30-real")
+            message(FATAL_ERROR "GGML_CUDA_LEGACY supports only CMAKE_CUDA_ARCHITECTURES=30-real")
+        endif()
+
+        set(CMAKE_CUDA_STANDARD 14)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        message(STATUS "Using legacy CUDA profile: CUDA 10.2, C++14, sm_30")
+    elseif (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
         # 60     == P100, FP16 CUDA intrinsics
@@ -112,6 +130,12 @@ if (CUDAToolkit_FOUND)
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    if (GGML_CUDA_LEGACY)
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "/allreduce\\.cu$")
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "/fattn")
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "/mmq")
+    endif()
+
     if (GGML_CUDA_FA_ALL_QUANTS)
         file(GLOB   SRCS "template-instances/fattn-vec*.cu")
         list(APPEND GGML_SOURCES_CUDA ${SRCS})
@@ -122,6 +146,12 @@ if (CUDAToolkit_FOUND)
             template-instances/fattn-vec-instance-q4_0-q4_0.cu
             template-instances/fattn-vec-instance-q8_0-q8_0.cu
             template-instances/fattn-vec-instance-bf16-bf16.cu)
+    endif()
+
+    if (GGML_CUDA_LEGACY)
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "/fattn")
+        add_compile_definitions(GGML_CUDA_LEGACY)
+        list(APPEND GGML_SOURCES_CUDA legacy-stubs.cu)
     endif()
 
     ggml_add_backend_library(ggml-cuda
