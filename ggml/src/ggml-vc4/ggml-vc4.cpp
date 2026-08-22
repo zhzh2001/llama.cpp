@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <limits.h>
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
@@ -77,6 +78,32 @@ static uint64_t get_time_us() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static FILE * vc4_open_kernel(const char * name, char * path, size_t path_size) {
+    const char * kernel_dir = getenv("VC4_QPU_KERNEL_DIR");
+    if (kernel_dir && kernel_dir[0] != '\0') {
+        int written = snprintf(path, path_size, "%s/%s", kernel_dir, name);
+        return written > 0 && (size_t) written < path_size ? fopen(path, "rb") : NULL;
+    }
+
+    char executable[PATH_MAX];
+    ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+    if (length <= 0 || (size_t) length >= sizeof(executable)) {
+        snprintf(path, path_size, "qpu_asm/%s", name);
+        return fopen(path, "rb");
+    }
+    executable[length] = '\0';
+
+    char * slash = strrchr(executable, '/');
+    if (!slash) {
+        snprintf(path, path_size, "qpu_asm/%s", name);
+        return fopen(path, "rb");
+    }
+    *slash = '\0';
+
+    int written = snprintf(path, path_size, "%s/qpu_asm/%s", executable, name);
+    return written > 0 && (size_t) written < path_size ? fopen(path, "rb") : NULL;
 }
 
 static uint64_t total_memcpy_us = 0;
@@ -595,7 +622,8 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
     }
 
 
-    FILE *f = fopen("/home/paleshell/libqpu_compute/qpu_asm/matvec_q4_0.bin", "rb");
+    char kernel_path[PATH_MAX];
+    FILE *f = vc4_open_kernel("matvec_q4_0.bin", kernel_path, sizeof(kernel_path));
     if (f) {
         fseek(f, 0, SEEK_END);
         unsigned code_size = ftell(f);
@@ -604,7 +632,7 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         fread(ctx->b_code_q4_0.arm_addr, 1, code_size, f);
         fclose(f);
     } else {
-        printf("VC4: Failed to load Q4_0 kernel binary!\n");
+        fprintf(stderr, "VC4: Failed to load Q4_0 kernel binary: %s\n", kernel_path);
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
         mbox_close(ctx->mb);
@@ -612,7 +640,7 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         return NULL;
     }
 
-    FILE *f8 = fopen("/home/paleshell/libqpu_compute/qpu_asm/matvec_q8_0.bin", "rb");
+    FILE *f8 = vc4_open_kernel("matvec_q8_0.bin", kernel_path, sizeof(kernel_path));
     if (f8) {
         fseek(f8, 0, SEEK_END);
         unsigned code_size = ftell(f8);
@@ -621,7 +649,7 @@ static ggml_backend_t ggml_backend_vc4_device_init_backend(ggml_backend_dev_t de
         fread(ctx->b_code_q8_0.arm_addr, 1, code_size, f8);
         fclose(f8);
     } else {
-        printf("VC4: Failed to load Q8_0 kernel binary!\n");
+        fprintf(stderr, "VC4: Failed to load Q8_0 kernel binary: %s\n", kernel_path);
         if (ctx->b_code_q4_0.arm_addr) qpu_mem_free(ctx->mb, &ctx->b_code_q4_0);
         qpu_exec_cleanup(&ctx->exec_ctx);
         qpu_enable(ctx->mb, 0);
