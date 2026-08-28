@@ -965,6 +965,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
             use = false;
         }
 
+        // pre-Pascal GPUs emulate __dp4a, so more rows per block to reuse each loaded y value pays off
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_PASCAL) {
+            use = nwarps > 1;
+        }
+
         return use;
     };
 
